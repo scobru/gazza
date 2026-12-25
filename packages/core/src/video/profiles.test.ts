@@ -32,6 +32,9 @@ test('profiles are looked up by name and unknown names are refused', () => {
   assert.equal(profileFor('whatsapp'), WHATSAPP_PROFILE);
   assert.equal(profileFor('googlephotos'), GOOGLE_PHOTOS_PROFILE);
   assert.throws(() => profileFor('tiktok'), /Unknown platform "tiktok"/);
+  for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    assert.throws(() => profileFor(key), new RegExp(`Unknown platform "${key}"`));
+  }
 });
 
 test('Google Photos inherits the most robust cells we have', () => {

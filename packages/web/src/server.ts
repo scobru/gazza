@@ -61,9 +61,91 @@ const MAX_FILE = Number(process.env.GAZZA_MAX_FILE ?? 8 * 1024 * 1024);
 const MAX_VIDEO = Number(process.env.GAZZA_MAX_VIDEO ?? 256 * 1024 * 1024);
 const MAX_QUEUE = Number(process.env.GAZZA_MAX_QUEUE ?? 4);
 const JOB_TTL_MS = Number(process.env.GAZZA_JOB_TTL_MS ?? 30 * 60 * 1000);
+/** Safe byte ceiling for user-supplied file names (well below Linux NAME_MAX 255). */
+export const MAX_NAME_BYTES = 200;
 
 /** A shared secret, if the operator wants one. Empty means open. */
 const TOKEN = process.env.GAZZA_TOKEN ?? '';
+
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+function httpError(status: number, message: string): Error & { status: number } {
+  return Object.assign(new Error(message), { status });
+}
+
+/**
+ * Validate a user-supplied file name for encoding or estimation.
+ * Rejects control characters (including NUL and CR/LF), strips path
+ * components, and enforces a strict UTF-8 byte ceiling.
+ */
+export function parseFileName(raw: string | null, fallback: string): string {
+  if (raw === null || raw === '') return fallback;
+  if (CONTROL_CHARS.test(raw)) {
+    throw httpError(400, 'File name contains invalid control characters');
+  }
+  const base = basename(raw.replace(/\\/g, '/'));
+  if (!base || base === '.' || base === '..') return fallback;
+  if (Buffer.byteLength(base, 'utf8') > MAX_NAME_BYTES) {
+    throw httpError(400, `File name is too long (maximum ${MAX_NAME_BYTES} bytes)`);
+  }
+  return base;
+}
+
+/** Best-effort sanitization for display/download headers (never throws). */
+function sanitizeDisplayName(raw: string, fallback: string): string {
+  const stripped = raw.replace(/[\x00-\x1f\x7f]/g, '').replace(/\\/g, '/');
+  let base = basename(stripped);
+  if (!base || base === '.' || base === '..') return fallback;
+  if (Buffer.byteLength(base, 'utf8') > MAX_NAME_BYTES) {
+    let trimmed = '';
+    let bytes = 0;
+    for (const ch of base) {
+      const chBytes = Buffer.byteLength(ch, 'utf8');
+      if (bytes + chBytes > MAX_NAME_BYTES) break;
+      trimmed += ch;
+      bytes += chBytes;
+    }
+    base = trimmed || fallback;
+  }
+  return base;
+}
+
+/** Safe RFC 6266 / RFC 5987 Content-Disposition header value. */
+export function contentDisposition(fileName: string, fallback = 'download'): string {
+  const clean = sanitizeDisplayName(fileName, fallback);
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_') || fallback;
+  const encoded = encodeURIComponent(clean).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+function resolveProfile(raw: string | null): VideoProfile {
+  try {
+    return profileFor(raw ?? 'youtube');
+  } catch (error) {
+    throw httpError(400, (error as Error).message);
+  }
+}
+
+function parseSplit(raw: string | null): number | undefined {
+  if (raw === null || raw === '') return undefined;
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw httpError(400, 'Invalid split duration');
+  }
+  return seconds;
+}
+
+function parseSize(raw: string | null): number {
+  if (raw === null || raw === '') return 0;
+  const size = Number(raw);
+  if (!Number.isFinite(size) || size < 0) {
+    throw httpError(400, 'Invalid file size');
+  }
+  return size;
+}
 
 /**
  * One ffmpeg at a time. It is CPU-bound and a carrier is minutes of encoding;
@@ -261,14 +343,38 @@ const passwordOf = (req: IncomingMessage): string => {
   return (Array.isArray(value) ? value[0] : value) ?? '';
 };
 
+interface ReadyPart {
+  path: string;
+  name: string;
+}
+
 /** Finished carriers, waiting to be downloaded once and then deleted. */
-const ready = new Map<string, { directory: string; parts: string[]; born: number }>();
+const ready = new Map<string, { directory: string; parts: ReadyPart[]; born: number }>();
+
+function streamFile(
+  res: ServerResponse,
+  path: string,
+  headers: Record<string, string | number>
+): void {
+  const stream = createReadStream(path);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      json(res, 404, { error: 'File is no longer available' });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  res.writeHead(200, headers);
+  stream.pipe(res);
+}
 
 async function handleEncode(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-  const fileName = basename(url.searchParams.get('name') ?? 'payload.bin');
-  const profile = profileFor(url.searchParams.get('platform') ?? 'youtube');
-  const splitParameter = url.searchParams.get('split');
-  const splitSeconds = splitParameter ? Number(splitParameter) : undefined;
+  const fileName = parseFileName(url.searchParams.get('name'), 'payload.bin');
+  const profile = resolveProfile(url.searchParams.get('platform'));
+  const splitSeconds = parseSplit(url.searchParams.get('split'));
 
   let data = new Uint8Array(await readBody(req, MAX_FILE));
   if (data.length === 0) return json(res, 400, { error: 'No file received' });
@@ -289,11 +395,16 @@ async function handleEncode(req: IncomingMessage, res: ServerResponse, url: URL)
   // Newline-delimited JSON: the browser reads progress as it arrives instead of
   // staring at a spinner for a minute.
   res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
-  const send = (event: unknown) => res.write(`${JSON.stringify(event)}\n`);
+  const send = (event: unknown) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
+  };
 
   const directory = await mkdtemp(join(tmpdir(), 'gazza-web-'));
   try {
-    const result = await exclusive(() => encodeFileToVideo(data, join(directory, `${carriedName}.mp4`), {
+    // Always write to a fixed server-generated filename on disk; user-supplied
+    // `name` stays in chunk metadata and Content-Disposition only, never in
+    // filesystem paths or ffmpeg arguments.
+    const result = await exclusive(() => encodeFileToVideo(data, join(directory, 'carrier.mp4'), {
       fileName: carriedName,
       mimeType: carriedType,
       profile,
@@ -302,9 +413,16 @@ async function handleEncode(req: IncomingMessage, res: ServerResponse, url: URL)
     }));
 
     const id = basename(directory);
-    ready.set(id, { directory, parts: result.parts, born: Date.now() });
+    const parts: ReadyPart[] = result.parts.map((path, i) => ({
+      path,
+      name:
+        result.parts.length === 1
+          ? `${carriedName}.mp4`
+          : `${carriedName}-${String(i + 1).padStart(3, '0')}.mp4`,
+    }));
+    ready.set(id, { directory, parts, born: Date.now() });
 
-    const sizes = await Promise.all(result.parts.map(async (p) => (await stat(p)).size));
+    const sizes = await Promise.all(parts.map(async (p) => (await stat(p.path)).size));
     send({
       done: true,
       id,
@@ -313,12 +431,12 @@ async function handleEncode(req: IncomingMessage, res: ServerResponse, url: URL)
       parityChunks: result.parityChunks,
       frames: result.frames,
       seconds: result.frames / profile.fps,
-      parts: result.parts.map((path, i) => ({ name: basename(path), bytes: sizes[i], index: i })),
+      parts: parts.map((part, i) => ({ name: part.name, bytes: sizes[i], index: i })),
     });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   } catch (error) {
     send({ error: (error as Error).message });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
     await rm(directory, { recursive: true, force: true });
   }
 }
@@ -330,12 +448,13 @@ async function handleDecode(req: IncomingMessage, res: ServerResponse, url: URL)
   const job = jobs.get(url.searchParams.get('job') ?? '');
   if (!job) return json(res, 404, { error: 'Unknown decode job' });
 
-  const profile = profileFor(url.searchParams.get('platform') ?? 'youtube');
+  const profile = resolveProfile(url.searchParams.get('platform'));
   const password = passwordOf(req);
 
   res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
-  const send = (event: unknown) => res.write(`${JSON.stringify(event)}
-`);
+  const send = (event: unknown) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
+  };
 
   try {
     if (job.files.length === 0) throw new Error('No video to decode: add a file');
@@ -374,162 +493,197 @@ async function handleDecode(req: IncomingMessage, res: ServerResponse, url: URL)
       framesRejected: result.framesRejected,
       recovered: result.recovered.length,
     });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   } catch (error) {
     send({ error: (error as Error).message });
-    res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   }
 }
 
 async function handleDownload(res: ServerResponse, id: string, index: number): Promise<void> {
   const entry = ready.get(id);
-  const path = entry?.parts[index];
-  if (!entry || !path) return json(res, 404, { error: 'Unknown or already collected carrier' });
+  const part = entry?.parts[index];
+  if (!entry || !part) return json(res, 404, { error: 'Unknown or already collected carrier' });
 
-  const { size } = await stat(path);
-  res.writeHead(200, {
+  let size: number;
+  try {
+    ({ size } = await stat(part.path));
+  } catch {
+    return json(res, 404, { error: 'Unknown or already collected carrier' });
+  }
+  streamFile(res, part.path, {
     'content-type': 'video/mp4',
     'content-length': size,
-    'content-disposition': `attachment; filename="${basename(path)}"`,
+    'content-disposition': contentDisposition(part.name, 'carrier.mp4'),
   });
-  createReadStream(path).pipe(res);
 }
 
-const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+export function createGazzaServer() {
+  return createServer(async (req, res) => {
+    try {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        return json(res, 400, { error: 'Malformed request URL' });
+      }
 
-  try {
-    if (TOKEN) {
-      const offered = req.headers['x-gazza-token'] ?? url.searchParams.get('token') ?? '';
-      if ((Array.isArray(offered) ? offered[0] : offered) !== TOKEN) {
-        return json(res, 401, { error: 'This instance is not open. A token is required.' });
+      if (TOKEN) {
+        const offered = req.headers['x-gazza-token'] ?? url.searchParams.get('token') ?? '';
+        if ((Array.isArray(offered) ? offered[0] : offered) !== TOKEN) {
+          return json(res, 401, { error: 'This instance is not open. A token is required.' });
+        }
+      }
+      if (req.method === 'GET' && url.pathname === '/') {
+        const page = await readFile(PAGE);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end(page);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/favicon.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'max-age=86400' });
+        return res.end(FAVICON);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/limits') {
+        return json(res, 200, {
+          maxFile: MAX_FILE,
+          maxVideo: MAX_VIDEO,
+          maxQueue: MAX_QUEUE,
+          jobTtlMinutes: Math.round(JOB_TTL_MS / 60000),
+          tools,
+          tokenRequired: TOKEN.length > 0,
+        });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/estimate') {
+        const profile = resolveProfile(url.searchParams.get('platform'));
+        const size = parseSize(url.searchParams.get('size'));
+        const name = parseFileName(url.searchParams.get('name'), 'payload.bin');
+        const split = parseSplit(url.searchParams.get('split'));
+        return json(res, 200, estimate(profile, size, name, split));
+      }
+
+      if (req.method === 'POST' && url.pathname === '/encode') {
+        return await handleEncode(req, res, url);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/decode/job') {
+        const directory = await mkdtemp(join(tmpdir(), 'gazza-job-'));
+        const id = basename(directory);
+        jobs.set(id, { directory, files: [], born: Date.now() });
+        return json(res, 200, { id });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/decode/upload') {
+        const job = jobs.get(url.searchParams.get('job') ?? '');
+        if (!job) return json(res, 404, { error: 'Unknown decode job' });
+        const path = join(job.directory, `part-${job.files.length}.mp4`);
+        await streamToFile(req, path, MAX_VIDEO);
+        job.files.push(path);
+        return json(res, 200, { files: job.files.length });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/decode') {
+        return await handleDecode(req, res, url);
+      }
+
+      const recovered = url.pathname.match(/^\/recovered\/([^/]+)$/);
+      if (req.method === 'GET' && recovered) {
+        const job = jobs.get(recovered[1]);
+        if (!job) return json(res, 404, { error: 'Unknown decode job' });
+        const path = join(job.directory, 'recovered');
+        let size: number;
+        try {
+          ({ size } = await stat(path));
+        } catch {
+          return json(res, 404, { error: 'Recovered file is not available yet' });
+        }
+        const name = url.searchParams.get('name') ?? 'recovered.bin';
+        return streamFile(res, path, {
+          'content-type': 'application/octet-stream',
+          'content-length': size,
+          'content-disposition': contentDisposition(name, 'recovered.bin'),
+        });
+      }
+
+      const download = url.pathname.match(/^\/download\/([^/]+)\/(\d+)$/);
+      if (req.method === 'GET' && download) {
+        return await handleDownload(res, download[1], Number(download[2]));
+      }
+
+      json(res, 404, { error: 'Not found' });
+    } catch (error) {
+      const status = (error as { status?: number }).status ?? 500;
+      if (!res.headersSent) {
+        json(res, status, { error: (error as Error).message });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
       }
     }
-    if (req.method === 'GET' && url.pathname === '/') {
-      const page = await readFile(PAGE);
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      return res.end(page);
+  });
+}
+
+export async function cleanupTempDirs(): Promise<void> {
+  const directories = [...ready.values(), ...jobs.values()].map((e) => e.directory);
+  ready.clear();
+  jobs.clear();
+  await Promise.all(directories.map((d) => rm(d, { recursive: true, force: true })));
+}
+
+if (require.main === module) {
+  const server = createGazzaServer();
+
+  /**
+   * Carriers are deleted when collected, but nobody has to collect them. Without
+   * this sweep an instance fills its disk with videos no one ever came back for.
+   */
+  setInterval(() => {
+    const cutoff = Date.now() - JOB_TTL_MS;
+    for (const [id, entry] of [...ready, ...jobs]) {
+      if (entry.born > cutoff) continue;
+      void rm(entry.directory, { recursive: true, force: true });
+      ready.delete(id);
+      jobs.delete(id);
+    }
+  }, 60_000).unref();
+
+  server.listen(PORT, HOST, () => {
+    // Say why this address was chosen. Without it a wrong bind is
+    // indistinguishable from an old build still running, and the proxy in front
+    // says only 502.
+    const why = process.env.HOST ? 'HOST was set'
+      : signal ? 'container detected via ' + signal
+      : 'no container detected';
+    process.stdout.write(`gazza is awake on http://${HOST}:${PORT} (${why})\n`);
+
+    if (!tools.ffmpeg || !tools.ffprobe) {
+      process.stdout.write('ffmpeg or ffprobe is missing: nothing will encode or decode until it is on PATH.\n');
     }
 
-    if (req.method === 'GET' && url.pathname === '/favicon.svg') {
-      res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'max-age=86400' });
-      return res.end(FAVICON);
-    }
-
-    if (req.method === 'GET' && url.pathname === '/limits') {
-      return json(res, 200, {
-        maxFile: MAX_FILE,
-        maxVideo: MAX_VIDEO,
-        maxQueue: MAX_QUEUE,
-        jobTtlMinutes: Math.round(JOB_TTL_MS / 60000),
-        tools,
-        tokenRequired: TOKEN.length > 0,
-      });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/estimate') {
-      const profile = profileFor(url.searchParams.get('platform') ?? 'youtube');
-      const size = Number(url.searchParams.get('size') ?? 0);
-      const split = url.searchParams.get('split');
-      return json(
-        res,
-        200,
-        estimate(profile, size, url.searchParams.get('name') ?? 'payload.bin', split ? Number(split) : undefined)
+    if (HOST !== '127.0.0.1' && HOST !== 'localhost') {
+      process.stdout.write(
+        `reachable beyond loopback. files <= ${humanSize(MAX_FILE)}, ` +
+          `videos <= ${humanSize(MAX_VIDEO)}, one encode at a time, ` +
+          `temporaries swept after ${Math.round(JOB_TTL_MS / 60000)} min, ` +
+          `token ${TOKEN ? 'required' : 'not set'}.\n`
       );
     }
+  });
 
-    if (req.method === 'POST' && url.pathname === '/encode') {
-      return await handleEncode(req, res, url);
-    }
-
-    if (req.method === 'POST' && url.pathname === '/decode/job') {
-      const directory = await mkdtemp(join(tmpdir(), 'gazza-job-'));
-      const id = basename(directory);
-      jobs.set(id, { directory, files: [], born: Date.now() });
-      return json(res, 200, { id });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/decode/upload') {
-      const job = jobs.get(url.searchParams.get('job') ?? '');
-      if (!job) return json(res, 404, { error: 'Unknown decode job' });
-      const path = join(job.directory, `part-${job.files.length}.mp4`);
-      await streamToFile(req, path, MAX_VIDEO);
-      job.files.push(path);
-      return json(res, 200, { files: job.files.length });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/decode') {
-      return await handleDecode(req, res, url);
-    }
-
-    const recovered = url.pathname.match(/^\/recovered\/([^/]+)$/);
-    if (req.method === 'GET' && recovered) {
-      const job = jobs.get(recovered[1]);
-      if (!job) return json(res, 404, { error: 'Unknown decode job' });
-      const path = join(job.directory, 'recovered');
-      const { size } = await stat(path);
-      const name = url.searchParams.get('name') ?? 'recovered.bin';
-      res.writeHead(200, {
-        'content-type': 'application/octet-stream',
-        'content-length': size,
-        'content-disposition': `attachment; filename="${basename(name)}"`,
-      });
-      return void createReadStream(path).pipe(res);
-    }
-
-    const download = url.pathname.match(/^\/download\/([^/]+)\/(\d+)$/);
-    if (req.method === 'GET' && download) {
-      return await handleDownload(res, download[1], Number(download[2]));
-    }
-
-    json(res, 404, { error: 'Not found' });
-  } catch (error) {
-    const status = (error as { status?: number }).status ?? 500;
-    json(res, status, { error: (error as Error).message });
-  }
-});
-
-/**
- * Carriers are deleted when collected, but nobody has to collect them. Without
- * this sweep an instance fills its disk with videos no one ever came back for.
- */
-setInterval(() => {
-  const cutoff = Date.now() - JOB_TTL_MS;
-  for (const [id, entry] of [...ready, ...jobs]) {
-    if (entry.born > cutoff) continue;
-    void rm(entry.directory, { recursive: true, force: true });
-    ready.delete(id);
-    jobs.delete(id);
-  }
-}, 60_000).unref();
-
-server.listen(PORT, HOST, () => {
-  // Say why this address was chosen. Without it a wrong bind is
-  // indistinguishable from an old build still running, and the proxy in front
-  // says only 502.
-  const why = process.env.HOST ? 'HOST was set'
-    : signal ? 'container detected via ' + signal
-    : 'no container detected';
-  process.stdout.write(`gazza is awake on http://${HOST}:${PORT} (${why})\n`);
-
-  if (!tools.ffmpeg || !tools.ffprobe) {
-    process.stdout.write('ffmpeg or ffprobe is missing: nothing will encode or decode until it is on PATH.\n');
-  }
-
-  if (HOST !== '127.0.0.1' && HOST !== 'localhost') {
-    process.stdout.write(
-      `reachable beyond loopback. files <= ${humanSize(MAX_FILE)}, ` +
-        `videos <= ${humanSize(MAX_VIDEO)}, one encode at a time, ` +
-        `temporaries swept after ${Math.round(JOB_TTL_MS / 60000)} min, ` +
-        `token ${TOKEN ? 'required' : 'not set'}.\n`
-    );
-  }
-});
-
-const cleanup = async () => {
-  const directories = [...ready.values(), ...jobs.values()].map((e) => e.directory);
-  await Promise.all(directories.map((d) => rm(d, { recursive: true, force: true })));
-  process.exit(0);
-};
-process.on('SIGINT', cleanup);
-process.on('SIGTERM', cleanup);
+  const cleanup = async (code = 0) => {
+    await cleanupTempDirs();
+    process.exit(code);
+  };
+  process.on('SIGINT', () => void cleanup(0));
+  process.on('SIGTERM', () => void cleanup(0));
+  process.on('uncaughtException', (err) => {
+    process.stderr.write(`Uncaught exception: ${err.stack ?? err.message}\n`);
+    void cleanup(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    const detail = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    process.stderr.write(`Unhandled rejection: ${detail}\n`);
+    void cleanup(1);
+  });
+}

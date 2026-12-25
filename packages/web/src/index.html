@@ -643,7 +643,11 @@ $('goDecode').addEventListener('click', async () => {
         a.className = 'part';
         a.href = '/recovered/' + id + '?name=' + encodeURIComponent(event.name);
         a.download = event.name;
-        a.innerHTML = '<span>' + event.name + '</span><span>' + humanBytes(event.bytes) + '</span>';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = event.name;
+        const sizeSpan = document.createElement('span');
+        sizeSpan.textContent = humanBytes(event.bytes);
+        a.append(nameSpan, sizeSpan);
         $('recovered').appendChild(a);
         $('decodeStats').innerHTML =
           '<dt>Frames</dt><dd>' + event.framesRead + ' read, ' + event.framesRejected + ' unreadable</dd>' +
@@ -731,7 +735,11 @@ $('go').addEventListener('click', async () => {
             a.className = 'part';
             a.href = `/download/${event.id}/${part.index}`;
             a.download = part.name;
-            a.innerHTML = `<span>${part.name}</span><span>${humanBytes(part.bytes)}</span>`;
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = part.name;
+            const sizeSpan = document.createElement('span');
+            sizeSpan.textContent = humanBytes(part.bytes);
+            a.append(nameSpan, sizeSpan);
             $('parts').appendChild(a);
           }
           $('result').hidden = false;

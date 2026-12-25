@@ -271,3 +271,16 @@ test('parts of different files are refused', { skip: !hasFfmpeg && 'ffmpeg not i
     /carry different files/
   );
 });
+
+test('ffmpeg failing early on an unwritable output path rejects cleanly without crashing', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async () => {
+  const unwritable = join(dir, 'nonexistent-subdir', 'a'.repeat(300) + '.mp4');
+  await assert.rejects(
+    () =>
+      encodeFileToVideo(randomBytes(4000, 46), unwritable, {
+        fileName: 'payload.bin',
+        mimeType: 'application/octet-stream',
+        profile: PROFILE,
+      }),
+    /ffmpeg exited/
+  );
+});

@@ -105,13 +105,25 @@ export function maxPayloadFor(
 }
 
 function write(stream: Writable, data: Uint8Array): Promise<void> {
+  if (stream.errored) return Promise.reject(stream.errored);
+  if (stream.destroyed) return Promise.reject(new Error('ffmpeg input stream closed'));
   return new Promise((resolve, reject) => {
-    stream.write(data, (err) => (err ? reject(err) : resolve()));
+    const onClose = () => reject(new Error('ffmpeg input stream closed'));
+    stream.once('close', onClose);
+    stream.write(data, (err) => {
+      stream.off('close', onClose);
+      if (err) reject(err);
+      else resolve();
+    });
   });
 }
 
 function ffmpeg(args: string[]) {
   const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  // A broken pipe or early exit must reject `done`, never emit an uncaught
+  // stream 'error' event (e.g. EPIPE) that terminates the Node.js process.
+  proc.stdin.on('error', () => {});
+  proc.stderr.on('error', () => {});
   let stderr = '';
   proc.stderr.on('data', (d) => {
     stderr += d;
@@ -125,6 +137,8 @@ function ffmpeg(args: string[]) {
       code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}:\n${stderr}`))
     );
   });
+  // Keep `done` handled if ffmpeg exits before the caller awaits it.
+  done.catch(() => {});
   return { proc, done, stderr: () => stderr };
 }
 
@@ -159,8 +173,10 @@ async function writeVideo(
     '-pix_fmt', 'yuv420p',
     outputPath,
   ]);
+  proc.stdout.on('error', () => {});
   proc.stdout.resume();
 
+  let writeErr: unknown;
   try {
     for (const chunk of chunks) {
       const pixels = renderFrame(serializeChunk(chunk), profile);
@@ -171,8 +187,27 @@ async function writeVideo(
     }
     proc.stdin.end();
   } catch (err) {
+    writeErr = err;
+    proc.stdin.destroy();
     proc.kill();
-    throw err;
+  }
+  if (writeErr) {
+    // Wait for ffmpeg to close so callers get ffmpeg's stderr error when it
+    // exited early (EPIPE / closed stdin) instead of a bare broken-pipe error.
+    try {
+      await done;
+    } catch (ffmpegErr) {
+      const code = (writeErr as NodeJS.ErrnoException).code;
+      if (
+        code === 'EPIPE' ||
+        code === 'EOF' ||
+        code === 'ERR_STREAM_DESTROYED' ||
+        (writeErr as Error).message === 'ffmpeg input stream closed'
+      ) {
+        throw ffmpegErr;
+      }
+    }
+    throw writeErr;
   }
   await done;
 }
@@ -278,19 +313,24 @@ async function eachFrame(
   const pending: Buffer[] = [];
   let pendingBytes = 0;
 
-  for await (const piece of proc.stdout) {
-    pending.push(piece as Buffer);
-    pendingBytes += (piece as Buffer).length;
-    if (pendingBytes < frameSize) continue;
+  try {
+    for await (const piece of proc.stdout) {
+      pending.push(piece as Buffer);
+      pendingBytes += (piece as Buffer).length;
+      if (pendingBytes < frameSize) continue;
 
-    let joined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
-    pending.length = 0;
-    while (joined.length >= frameSize) {
-      onFrame(joined.subarray(0, frameSize));
-      joined = joined.subarray(frameSize);
+      let joined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+      pending.length = 0;
+      while (joined.length >= frameSize) {
+        onFrame(joined.subarray(0, frameSize));
+        joined = joined.subarray(frameSize);
+      }
+      pending.push(joined);
+      pendingBytes = joined.length;
     }
-    pending.push(joined);
-    pendingBytes = joined.length;
+  } catch (err) {
+    proc.kill();
+    throw err;
   }
   await done;
 }
@@ -341,18 +381,23 @@ export async function detectCrop(inputPath: string, sampleFrames = 12): Promise<
     }
   };
 
-  for await (const piece of proc.stdout) {
-    pending.push(piece as Buffer);
-    pendingBytes += (piece as Buffer).length;
-    if (pendingBytes < frameSize) continue;
-    let joined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
-    pending.length = 0;
-    while (joined.length >= frameSize) {
-      measure(joined.subarray(0, frameSize));
-      joined = joined.subarray(frameSize);
+  try {
+    for await (const piece of proc.stdout) {
+      pending.push(piece as Buffer);
+      pendingBytes += (piece as Buffer).length;
+      if (pendingBytes < frameSize) continue;
+      let joined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+      pending.length = 0;
+      while (joined.length >= frameSize) {
+        measure(joined.subarray(0, frameSize));
+        joined = joined.subarray(frameSize);
+      }
+      pending.push(joined);
+      pendingBytes = joined.length;
     }
-    pending.push(joined);
-    pendingBytes = joined.length;
+  } catch (err) {
+    proc.kill();
+    throw err;
   }
   await done;
 
@@ -504,7 +549,8 @@ async function probe(inputPath: string): Promise<SourceInfo | undefined> {
       '-show_entries', 'format=bit_rate',
       '-of', 'default=nw=1',
       inputPath,
-    ]);
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    proc.stdout.on('error', () => {});
     let out = '';
     proc.stdout.on('data', (d) => (out += d));
     proc.on('error', () => resolve(undefined));

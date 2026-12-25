@@ -134,7 +134,9 @@ export const PROFILES: Record<Exclude<Platform, 'custom'>, VideoProfile> = {
 };
 
 export function profileFor(platform: string): VideoProfile {
-  const profile = PROFILES[platform as Exclude<Platform, 'custom'>];
+  const profile = Object.prototype.hasOwnProperty.call(PROFILES, platform)
+    ? PROFILES[platform as Exclude<Platform, 'custom'>]
+    : undefined;
   if (!profile) {
     throw new Error(`Unknown platform "${platform}", expected one of ${Object.keys(PROFILES).join(', ')}`);
   }
